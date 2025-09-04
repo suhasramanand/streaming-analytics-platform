@@ -1,0 +1,235 @@
+name: Deploy Streaming Analytics Platform
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+        - dev
+        - staging
+        - prod
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-images:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Log in to Container Registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Build and push Kafka Producer image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./kafka-producer
+        push: true
+        tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/streaming-producer:${{ github.sha }}
+
+    - name: Build and push Spark Job image
+      uses: docker/build-push-action@v5
+      with:
+        context: ./spark-jobs
+        push: true
+        tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/streaming-spark:${{ github.sha }}
+
+  terraform:
+    runs-on: ubuntu-latest
+    needs: build-images
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v3
+      with:
+        terraform_version: "1.5.0"
+
+    - name: Setup Google Cloud CLI
+      uses: google-github-actions/setup-gcloud@v2
+      with:
+        project_id: ${{ secrets.GCP_PROJECT_ID }}
+        service_account_key: ${{ secrets.GCP_SA_KEY }}
+        export_default_credentials: true
+
+    - name: Terraform Init
+      working-directory: ./terraform
+      run: |
+        terraform init -backend-config="bucket=${{ secrets.TERRAFORM_STATE_BUCKET }}"
+
+    - name: Terraform Plan
+      working-directory: ./terraform
+      run: |
+        terraform plan \
+          -var="project_id=${{ secrets.GCP_PROJECT_ID }}" \
+          -var="environment=${{ github.event.inputs.environment || 'dev' }}" \
+          -out=tfplan
+
+    - name: Terraform Apply
+      if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+      working-directory: ./terraform
+      run: terraform apply tfplan
+
+  deploy-k8s:
+    runs-on: ubuntu-latest
+    needs: terraform
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Google Cloud CLI
+      uses: google-github-actions/setup-gcloud@v2
+      with:
+        project_id: ${{ secrets.GCP_PROJECT_ID }}
+        service_account_key: ${{ secrets.GCP_SA_KEY }}
+        export_default_credentials: true
+
+    - name: Get GKE credentials
+      run: |
+        gcloud container clusters get-credentials streaming-analytics-cluster \
+          --zone=us-central1-a \
+          --project=${{ secrets.GCP_PROJECT_ID }}
+
+    - name: Deploy Strimzi Operator
+      run: |
+        helm repo add strimzi https://strimzi.io/charts/
+        helm upgrade --install strimzi strimzi/strimzi-kafka-operator \
+          --namespace kafka \
+          --create-namespace
+
+    - name: Deploy Kafka Cluster
+      run: |
+        helm upgrade --install kafka ./helm/kafka \
+          --namespace kafka \
+          --create-namespace
+
+    - name: Deploy Spark Operator
+      run: |
+        helm repo add spark-operator https://googlecloudplatform.github.io/spark-on-k8s-operator
+        helm upgrade --install spark-operator spark-operator/spark-operator \
+          --namespace spark \
+          --create-namespace
+
+    - name: Deploy Spark Jobs
+      run: |
+        kubectl apply -f spark-jobs/spark-application.yaml
+
+    - name: Deploy Trino
+      run: |
+        helm upgrade --install trino ./trino \
+          --namespace trino \
+          --create-namespace
+
+    - name: Deploy Monitoring
+      run: |
+        kubectl apply -f observability/
+
+  validate:
+    runs-on: ubuntu-latest
+    needs: deploy-k8s
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Google Cloud CLI
+      uses: google-github-actions/setup-gcloud@v2
+      with:
+        project_id: ${{ secrets.GCP_PROJECT_ID }}
+        service_account_key: ${{ secrets.GCP_SA_KEY }}
+        export_default_credentials: true
+
+    - name: Get GKE credentials
+      run: |
+        gcloud container clusters get-credentials streaming-analytics-cluster \
+          --zone=us-central1-a \
+          --project=${{ secrets.GCP_PROJECT_ID }}
+
+    - name: Validate Kafka deployment
+      run: |
+        kubectl wait --for=condition=ready pod -l strimzi.io/cluster=streaming-kafka -n kafka --timeout=300s
+
+    - name: Validate Spark deployment
+      run: |
+        kubectl wait --for=condition=ready pod -l app=streaming-analytics -n spark --timeout=300s
+
+    - name: Validate Trino deployment
+      run: |
+        kubectl wait --for=condition=ready pod -l app=trino-cluster -n trino --timeout=300s
+
+  performance-test:
+    runs-on: ubuntu-latest
+    needs: validate
+    environment: ${{ github.event.inputs.environment || 'dev' }}
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Google Cloud CLI
+      uses: google-github-actions/setup-gcloud@v2
+      with:
+        project_id: ${{ secrets.GCP_PROJECT_ID }}
+        service_account_key: ${{ secrets.GCP_SA_KEY }}
+        export_default_credentials: true
+
+    - name: Get GKE credentials
+      run: |
+        gcloud container clusters get-credentials streaming-analytics-cluster \
+          --zone=us-central1-a \
+          --project=${{ secrets.GCP_PROJECT_ID }}
+
+    - name: Run Performance Tests
+      run: |
+        cd performance-testing
+        go run main.go --events-per-minute=100000 --duration-minutes=5
+
+    - name: Collect Performance Metrics
+      run: |
+        kubectl port-forward -n monitoring svc/prometheus 9090:9090 &
+        sleep 10
+        curl -s "http://localhost:9090/api/v1/query?query=rate(kafka_server_brokertopicmetrics_messagesin_total[5m])" | jq .
+        pkill -f "port-forward"
+
+  cleanup:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Google Cloud CLI
+      uses: google-github-actions/setup-gcloud@v2
+      with:
+        project_id: ${{ secrets.GCP_PROJECT_ID }}
+        service_account_key: ${{ secrets.GCP_SA_KEY }}
+        export_default_credentials: true
+
+    - name: Get GKE credentials
+      run: |
+        gcloud container clusters get-credentials streaming-analytics-cluster \
+          --zone=us-central1-a \
+          --project=${{ secrets.GCP_PROJECT_ID }}
+
+    - name: Cleanup test resources
+      run: |
+        kubectl delete namespace test-streaming-analytics --ignore-not-found=true
