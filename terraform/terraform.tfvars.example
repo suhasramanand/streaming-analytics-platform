@@ -1,0 +1,17 @@
+# Copy this file to terraform.tfvars and update with your values
+project_id = "your-gcp-project-id"
+region = "us-central1"
+zone   = "us-central1-a"
+cluster_name = "streaming-analytics-cluster"
+environment  = "dev"  # dev, staging, prod
+
+# Node pool configuration
+min_node_count = 1
+max_node_count = 10
+machine_type   = "e2-standard-4"
+disk_size_gb   = 100
+
+# Network configuration
+network_name = "streaming-analytics-vpc"
+subnet_name  = "streaming-analytics-subnet"
+subnet_cidr  = "10.0.0.0/24"
